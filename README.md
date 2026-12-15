@@ -14,27 +14,46 @@ Unlike raw DevTools wrappers that require extra LLM round-trips for script injec
 
 ## Quick Start
 
-### 1. Build & Check Setup
+### Option A: Zero-clone via GitHub (`npx`)
 ```bash
+npx -y github:mkhitar-abrahamyan/chrome-pilot-mcp --doctor
+```
+
+### Option B: Local clone & build
+```bash
+git clone https://github.com/mkhitar-abrahamyan/chrome-pilot-mcp.git
+cd chrome-pilot-mcp
 npm install
 npm run build
 node dist/index.js --doctor
 ```
 
-### 2. Enable Chrome Remote Debugging (for `attach` mode)
+### Enable Chrome Remote Debugging (for `attach` mode)
 Start Chrome with:
 ```bash
 chrome --remote-debugging-port=9222
 ```
 Or enable remote debugging in `chrome://inspect/#remote-debugging`.
 
-### 3. Configure in your MCP Client
+## Client Setup
+
+### Claude Code
+```bash
+claude mcp add chrome-pilot -- npx -y github:mkhitar-abrahamyan/chrome-pilot-mcp
+```
+
+### Codex CLI
+```bash
+codex mcp add chrome-pilot -- npx -y github:mkhitar-abrahamyan/chrome-pilot-mcp
+```
+
+### Cursor / Windsurf / Antigravity / VS Code (MCP JSON)
 ```json
 {
   "mcpServers": {
     "chrome-pilot": {
-      "command": "node",
-      "args": ["/path/to/chrome-pilot-mcp/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "github:mkhitar-abrahamyan/chrome-pilot-mcp"],
       "env": {
         "CDP_URL": "http://127.0.0.1:9222"
       }
@@ -42,7 +61,7 @@ Or enable remote debugging in `chrome://inspect/#remote-debugging`.
   }
 }
 ```
-Set `CHROME_PILOT_AUTO_LAUNCH=1` in `env` if you want it to automatically launch Chrome when no CDP instance is running.
+For a local clone, replace `"command": "npx"` with `"command": "node"` and `"args": ["/path/to/chrome-pilot-mcp/dist/index.js"]`. Set `"CHROME_PILOT_AUTO_LAUNCH": "1"` in `env` if you want it to automatically launch Chrome when no CDP instance is running.
 
 ## Tools (26)
 
