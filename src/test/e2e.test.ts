@@ -316,6 +316,20 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
     );
     assert.equal(customUploadText.result, 'notes.txt');
 
+    // Also test local-file upload on custom button so recording_export records filechooser code
+    const customFileUp = parseToolJson(
+      await client.callTool({
+        name: 'act_upload',
+        arguments: {
+          role: 'button',
+          name: 'Upload Document',
+          files: [uploadFile],
+        },
+      }),
+    );
+    assert.equal(customFileUp.strategy, 'filechooser');
+    assert.equal(customFileUp.uploadedCount, 1);
+
     // 8. Drag and drop
     const drag = parseToolJson(
       await client.callTool({
@@ -390,7 +404,7 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
     assert.ok(failedApi, 'Expected 500 failure for /api/fail');
     assert.ok(failedApi.responseBody?.includes('server exploded'), 'Expected captured 500 response body');
 
-    // 12. Deterministic layout check
+    // 12. Deterministic layout check + verify HUD transitions out of 'working' to 'done'
     const layout = parseToolJson(
       await client.callTool({
         name: 'layout_check',
@@ -402,6 +416,16 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
     assert.equal(vp.horizontalOverflowPx, 0);
     assert.equal(align.centeredHorizontally, true);
     assert.equal(align.centeredVertically, true);
+
+    const hudAfterLayout = parseToolJson(
+      await client.callTool({
+        name: 'evaluate_js',
+        arguments: {
+          expression: "() => JSON.parse(sessionStorage.getItem('__chromePilotOverlayState') || '{}').statusState",
+        },
+      }),
+    );
+    assert.equal(hudAfterLayout.result, 'done', 'HUD status must transition to done after layout_check');
 
     // 13. Emulate mobile + dark mode
     await client.callTool({
@@ -522,6 +546,9 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
     assert.ok(!spec.includes('super-secret-123'), 'Must never leak raw password');
     assert.ok(spec.includes('[NET FAIL]'));
     assert.ok(spec.includes('[CONSOLE ERROR]'));
+    assert.ok(spec.includes(`page.waitForEvent('filechooser')`), 'Custom-button upload must export filechooser code');
+    assert.ok(spec.includes('fileChooser.setFiles('));
+    assert.ok(!spec.includes('Upload Document"}).setInputFiles('), 'Must never emit setInputFiles on a non-input button');
 
     // 17. Overlay stays disabled across reload
     await client.callTool({

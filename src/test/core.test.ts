@@ -77,6 +77,40 @@ test('recorder: exports runnable Playwright test with env vars and diagnostic co
   assert.ok(spec.includes(`expect(page).toHaveURL("https://example.com/dashboard")`));
 });
 
+test('recorder: emits strategy-specific Playwright code for direct, nested, and filechooser uploads', () => {
+  const recorder = new ActionRecorder();
+  recorder.record({
+    kind: 'upload',
+    locatorCode: 'page.locator("#direct")',
+    files: ['/tmp/a.txt'],
+    uploadStrategy: 'direct-input',
+  });
+  recorder.record({
+    kind: 'upload',
+    locatorCode: 'page.locator(".drop-wrapper")',
+    files: ['/tmp/b.txt'],
+    uploadStrategy: 'nested-input',
+  });
+  recorder.record({
+    kind: 'upload',
+    locatorCode: 'page.getByRole("button", {"name":"Upload"})',
+    files: ['/tmp/c.txt'],
+    uploadStrategy: 'filechooser',
+  });
+
+  const spec = recorder.exportPlaywrightTest('upload strategies');
+  assert.ok(spec.includes('await page.locator("#direct").setInputFiles(["/tmp/a.txt"]);'));
+  assert.ok(
+    spec.includes(
+      `await page.locator(".drop-wrapper").locator('input[type="file"]').first().setInputFiles(["/tmp/b.txt"]);`,
+    ),
+  );
+  assert.ok(spec.includes(`page.waitForEvent('filechooser')`));
+  assert.ok(spec.includes(`page.getByRole("button", {"name":"Upload"}).click()`));
+  assert.ok(spec.includes(`await fileChooser.setFiles(["/tmp/c.txt"]);`));
+  assert.ok(!spec.includes(`page.getByRole("button", {"name":"Upload"}).setInputFiles`));
+});
+
 test('locator: describes locator specs cleanly', () => {
   assert.equal(
     describeLocator({ role: 'button', name: 'Save', nth: 0 }),

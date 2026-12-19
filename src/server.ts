@@ -175,15 +175,21 @@ export function createChromePilotServer(manager = new BrowserManager()): {
         `${args.action === 'goto' ? `Navigating to ${sanitizeUrl(args.url || '')}` : `${args.action}...`}`,
       );
 
-      if (args.action === 'goto') {
-        if (!args.url) throw new Error('url is required when action="goto".');
-        await page.goto(args.url, { waitUntil, timeout });
-      } else if (args.action === 'reload') {
-        await page.reload({ waitUntil, timeout });
-      } else if (args.action === 'back') {
-        await page.goBack({ waitUntil, timeout });
-      } else if (args.action === 'forward') {
-        await page.goForward({ waitUntil, timeout });
+      try {
+        if (args.action === 'goto') {
+          if (!args.url) throw new Error('url is required when action="goto".');
+          await page.goto(args.url, { waitUntil, timeout });
+        } else if (args.action === 'reload') {
+          await page.reload({ waitUntil, timeout });
+        } else if (args.action === 'back') {
+          await page.goBack({ waitUntil, timeout });
+        } else if (args.action === 'forward') {
+          await page.goForward({ waitUntil, timeout });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.split('\n')[0] : String(err);
+        await manager.setOverlayStatus(page, 'error', `Navigation failed: ${msg}`, 'err');
+        throw err;
       }
 
       await diagnostics.flush(400);
@@ -234,13 +240,19 @@ export function createChromePilotServer(manager = new BrowserManager()): {
         args.query ? `Inspecting elements matching "${args.query}"...` : 'Inspecting page elements...',
       );
       let targetFrame = managed.page.mainFrame();
-      if (args.frame) {
-        const frameHandle = await managed.page.locator(args.frame).first().elementHandle();
-        const contentFrame = frameHandle ? await frameHandle.contentFrame() : null;
-        if (!contentFrame) {
-          throw new Error(`Could not resolve iframe "${args.frame}".`);
+      try {
+        if (args.frame) {
+          const frameHandle = await managed.page.locator(args.frame).first().elementHandle();
+          const contentFrame = frameHandle ? await frameHandle.contentFrame() : null;
+          if (!contentFrame) {
+            throw new Error(`Could not resolve iframe "${args.frame}".`);
+          }
+          targetFrame = contentFrame;
         }
-        targetFrame = contentFrame;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.split('\n')[0] : String(err);
+        await manager.setOverlayStatus(managed.page, 'error', `Inspect failed: ${msg}`, 'err');
+        throw err;
       }
 
       const selector =
@@ -1018,83 +1030,94 @@ export function createChromePilotServer(manager = new BrowserManager()): {
         'working',
         args.selector ? `Checking layout (${args.selector})...` : 'Checking page layout...',
       );
-      let targetFrame = managed.page.mainFrame();
-      if (args.frame) {
-        const fh = await managed.page.locator(args.frame).first().elementHandle();
-        const cf = fh ? await fh.contentFrame() : null;
-        if (!cf) throw new Error(`Could not resolve iframe "${args.frame}".`);
-        targetFrame = cf;
-      }
-      const result = await targetFrame.evaluate(
-        ({ sel, compareSel, props }) => {
-          const doc = document.documentElement;
-          const viewport = {
-            innerWidth: window.innerWidth,
-            innerHeight: window.innerHeight,
-            scrollWidth: doc.scrollWidth,
-            clientWidth: doc.clientWidth,
-            horizontalOverflowPx: Math.max(0, doc.scrollWidth - doc.clientWidth),
-          };
+      try {
+        let targetFrame = managed.page.mainFrame();
+        if (args.frame) {
+          const fh = await managed.page.locator(args.frame).first().elementHandle();
+          const cf = fh ? await fh.contentFrame() : null;
+          if (!cf) throw new Error(`Could not resolve iframe "${args.frame}".`);
+          targetFrame = cf;
+        }
+        const result = await targetFrame.evaluate(
+          ({ sel, compareSel, props }) => {
+            const doc = document.documentElement;
+            const viewport = {
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
+              scrollWidth: doc.scrollWidth,
+              clientWidth: doc.clientWidth,
+              horizontalOverflowPx: Math.max(0, doc.scrollWidth - doc.clientWidth),
+            };
 
-          const measure = (css: string) => {
-            const el = document.querySelector(css) as HTMLElement | null;
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            const cs = window.getComputedStyle(el);
-            const styles: Record<string, string> = {};
-            for (const p of props) {
-              styles[p] = cs.getPropertyValue(
-                p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase()),
+            const measure = (css: string) => {
+              const el = document.querySelector(css) as HTMLElement | null;
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              const cs = window.getComputedStyle(el);
+              const styles: Record<string, string> = {};
+              for (const p of props) {
+                styles[p] = cs.getPropertyValue(
+                  p.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase()),
+                );
+              }
+              return {
+                selector: css,
+                rect: {
+                  x: Number(r.x.toFixed(2)),
+                  y: Number(r.y.toFixed(2)),
+                  width: Number(r.width.toFixed(2)),
+                  height: Number(r.height.toFixed(2)),
+                  centerX: Number((r.x + r.width / 2).toFixed(2)),
+                  centerY: Number((r.y + r.height / 2).toFixed(2)),
+                },
+                overflowX: el.scrollWidth > el.clientWidth,
+                overflowY: el.scrollHeight > el.clientHeight,
+                styles,
+              };
+            };
+
+            const primary = sel ? measure(sel) : null;
+            const secondary = compareSel ? measure(compareSel) : null;
+
+            let alignment = null;
+            if (primary && secondary) {
+              const dx = Number((primary.rect.centerX - secondary.rect.centerX).toFixed(2));
+              const dy = Number((primary.rect.centerY - secondary.rect.centerY).toFixed(2));
+              const overlaps = !(
+                primary.rect.x + primary.rect.width <= secondary.rect.x ||
+                primary.rect.x >= secondary.rect.x + secondary.rect.width ||
+                primary.rect.y + primary.rect.height <= secondary.rect.y ||
+                primary.rect.y >= secondary.rect.y + secondary.rect.height
               );
+              alignment = {
+                centerDeltaX: dx,
+                centerDeltaY: dy,
+                centeredHorizontally: Math.abs(dx) <= 1,
+                centeredVertically: Math.abs(dy) <= 1,
+                overlaps,
+              };
             }
-            return {
-              selector: css,
-              rect: {
-                x: Number(r.x.toFixed(2)),
-                y: Number(r.y.toFixed(2)),
-                width: Number(r.width.toFixed(2)),
-                height: Number(r.height.toFixed(2)),
-                centerX: Number((r.x + r.width / 2).toFixed(2)),
-                centerY: Number((r.y + r.height / 2).toFixed(2)),
-              },
-              overflowX: el.scrollWidth > el.clientWidth,
-              overflowY: el.scrollHeight > el.clientHeight,
-              styles,
-            };
-          };
 
-          const primary = sel ? measure(sel) : null;
-          const secondary = compareSel ? measure(compareSel) : null;
+            return { viewport, primary, secondary, alignment };
+          },
+          {
+            sel: args.selector || null,
+            compareSel: args.compareToSelector || null,
+            props: args.styleProps ?? ['display', 'fontSize', 'fontWeight', 'color', 'backgroundColor'],
+          },
+        );
 
-          let alignment = null;
-          if (primary && secondary) {
-            const dx = Number((primary.rect.centerX - secondary.rect.centerX).toFixed(2));
-            const dy = Number((primary.rect.centerY - secondary.rect.centerY).toFixed(2));
-            const overlaps = !(
-              primary.rect.x + primary.rect.width <= secondary.rect.x ||
-              primary.rect.x >= secondary.rect.x + secondary.rect.width ||
-              primary.rect.y + primary.rect.height <= secondary.rect.y ||
-              primary.rect.y >= secondary.rect.y + secondary.rect.height
-            );
-            alignment = {
-              centerDeltaX: dx,
-              centerDeltaY: dy,
-              centeredHorizontally: Math.abs(dx) <= 1,
-              centeredVertically: Math.abs(dy) <= 1,
-              overlaps,
-            };
-          }
-
-          return { viewport, primary, secondary, alignment };
-        },
-        {
-          sel: args.selector || null,
-          compareSel: args.compareToSelector || null,
-          props: args.styleProps ?? ['display', 'fontSize', 'fontWeight', 'color', 'backgroundColor'],
-        },
-      );
-
-      return jsonText({ tabId: managed.id, url: sanitizeUrl(managed.page.url()), ...result });
+        await manager.setOverlayStatus(
+          managed.page,
+          'done',
+          args.selector ? `Checked layout (${args.selector})` : 'Checked page layout',
+        );
+        return jsonText({ tabId: managed.id, url: sanitizeUrl(managed.page.url()), ...result });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.split('\n')[0] : String(err);
+        await manager.setOverlayStatus(managed.page, 'error', `Layout check failed: ${msg}`, 'err');
+        throw err;
+      }
     },
   );
 
@@ -1315,25 +1338,41 @@ export function createChromePilotServer(manager = new BrowserManager()): {
           return { isFile, hasNestedFile };
         });
 
-        const box = await locator.boundingBox().catch(() => null);
-        await manager.showOverlayAction(
-          page,
-          'upload',
-          box,
-          `${fileNames.length} file(s) -> ${targetDesc}`,
-        );
-
         if (elInfo.isFile) {
           strategy = 'direct-input';
+          const box = await locator.boundingBox().catch(() => null);
+          await manager.showOverlayAction(
+            page,
+            'upload',
+            box,
+            `${fileNames.length} file(s) -> ${targetDesc}`,
+          );
           await locator.setInputFiles(payload, { timeout });
         } else if (elInfo.hasNestedFile) {
           strategy = 'nested-input';
+          await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+          const box = await locator.boundingBox().catch(() => null);
+          await manager.showOverlayAction(
+            page,
+            'upload',
+            box,
+            `${fileNames.length} file(s) -> ${targetDesc}`,
+          );
           await locator.locator('input[type="file"]').first().setInputFiles(payload, { timeout });
         } else {
           // Custom Upload button, <label>, or JS-triggered file picker -> intercept filechooser
           strategy = 'filechooser';
+          await locator.waitFor({ state: 'visible', timeout });
+          await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+          const box = await locator.boundingBox().catch(() => null);
+          await manager.showOverlayAction(
+            page,
+            'upload',
+            box,
+            `${fileNames.length} file(s) -> ${targetDesc}`,
+          );
           const [chooser] = await Promise.all([
-            page.waitForEvent('filechooser', { timeout: Math.min(timeout, 8000) }),
+            page.waitForEvent('filechooser', { timeout }),
             locator.click({ timeout }),
           ]);
           await chooser.setFiles(payload);
@@ -1345,12 +1384,8 @@ export function createChromePilotServer(manager = new BrowserManager()): {
           `Uploaded ${fileNames.length} file(s) (${strategy})`,
         );
       } catch (err) {
-        await manager.setOverlayStatus(
-          page,
-          'error',
-          `Upload failed: ${(err as Error).message.split('\n')[0]}`,
-          'err',
-        );
+        const msg = err instanceof Error ? err.message.split('\n')[0] : String(err);
+        await manager.setOverlayStatus(page, 'error', `Upload failed: ${msg}`, 'err');
         throw err;
       }
 
@@ -1359,7 +1394,15 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       const delta = diagnostics.diffSince(mark);
 
       if (hasPaths && !hasInline) {
-        manager.recorder.record({ kind: 'upload', locatorCode: code, files: args.files }, delta);
+        manager.recorder.record(
+          {
+            kind: 'upload',
+            locatorCode: code,
+            files: args.files,
+            uploadStrategy: strategy,
+          },
+          delta,
+        );
       }
 
       return jsonText({

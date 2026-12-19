@@ -86,7 +86,22 @@ export class ActionRecorder {
           break;
         case 'upload':
           if (step.locatorCode) {
-            lines.push(`  await ${step.locatorCode}.setInputFiles(${JSON.stringify(step.files ?? [])});`);
+            const filesArg = JSON.stringify(step.files ?? []);
+            if (step.uploadStrategy === 'filechooser') {
+              lines.push(`  {`);
+              lines.push(`    const [fileChooser] = await Promise.all([`);
+              lines.push(`      page.waitForEvent('filechooser'),`);
+              lines.push(`      ${step.locatorCode}.click(),`);
+              lines.push(`    ]);`);
+              lines.push(`    await fileChooser.setFiles(${filesArg});`);
+              lines.push(`  }`);
+            } else if (step.uploadStrategy === 'nested-input') {
+              lines.push(
+                `  await ${step.locatorCode}.locator('input[type="file"]').first().setInputFiles(${filesArg});`,
+              );
+            } else {
+              lines.push(`  await ${step.locatorCode}.setInputFiles(${filesArg});`);
+            }
           }
           break;
         case 'url_assert':
