@@ -177,9 +177,10 @@ export interface NetworkMockRule {
 
 export interface RecordedStep {
   timestamp: string;
-  kind: 'goto' | 'reload' | 'click' | 'dblclick' | 'fill' | 'select' | 'key' | 'note' | 'url_assert';
+  kind: 'goto' | 'reload' | 'click' | 'dblclick' | 'fill' | 'select' | 'key' | 'upload' | 'note' | 'url_assert';
   locatorCode?: string;
   value?: string;
+  files?: string[];
   envVar?: string;
   url?: string;
   key?: string;

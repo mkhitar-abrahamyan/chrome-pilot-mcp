@@ -178,12 +178,16 @@ export class BrowserManager {
         this.browser = await chromium.connectOverCDP(discoveredUrl);
         this.connectionKind = 'cdp';
         this.cdpUrl = discoveredUrl;
-        await this.attachToBrowser(this.browser);
-        return {
-          kind: 'cdp',
-          cdpUrl: discoveredUrl,
-          tabs: await this.listTabs(),
-        };
+    await this.attachToBrowser(this.browser);
+    if (this.overlayEnabled && this.activeTabId) {
+      const active = this.pages.get(this.activeTabId);
+      if (active) await this.injectOverlayIntoPage(active.page);
+    }
+    return {
+      kind: 'cdp',
+      cdpUrl: discoveredUrl,
+      tabs: await this.listTabs(),
+    };
       }
       if (mode === 'attach') {
         const attempted = options.cdpUrl || process.env.CDP_URL || 'http://127.0.0.1:9222 (and DevToolsActivePort)';
@@ -339,6 +343,9 @@ export class BrowserManager {
     } catch {
       // Ignore focus errors
     }
+    if (this.overlayEnabled) {
+      await this.injectOverlayIntoPage(entry.page);
+    }
     return entry;
   }
 
@@ -401,6 +408,29 @@ export class BrowserManager {
     }
   }
 
+  async setOverlayStatus(
+    page: Page,
+    state: 'idle' | 'working' | 'acting' | 'done' | 'error',
+    text: string,
+    logKind?: string,
+  ): Promise<void> {
+    if (!this.overlayEnabled) return;
+    await this.injectOverlayIntoPage(page);
+    await page
+      .evaluate(
+        ({ s, t, lk }) => {
+          const w = window as unknown as {
+            __chromePilotOverlay?: {
+              setStatus?: (state: string, text: string, logKind?: string) => void;
+            };
+          };
+          w.__chromePilotOverlay?.setStatus?.(s, t, lk);
+        },
+        { s: state, t: text, lk: logKind },
+      )
+      .catch(() => {});
+  }
+
   async showOverlayAction(
     page: Page,
     kind: string,
@@ -422,6 +452,13 @@ export class BrowserManager {
         { k: kind, r: rect, l: label },
       )
       .catch(() => {});
+
+    // Brief visual dwell so the human eye clearly sees the cursor glide onto the target before the action executes
+    const envDelay = Number(process.env.CHROME_PILOT_CURSOR_DELAY_MS ?? '160');
+    const delayMs = Number.isFinite(envDelay) ? Math.max(0, Math.min(envDelay, 1500)) : 160;
+    if (rect && delayMs > 0) {
+      await page.waitForTimeout(delayMs).catch(() => {});
+    }
   }
 
   async addOverlayNote(page: Page, text: string): Promise<void> {

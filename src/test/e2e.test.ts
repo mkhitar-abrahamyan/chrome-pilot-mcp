@@ -42,6 +42,10 @@ const TEST_HTML = `<!doctype html>
   <input id="file-upload" type="file" />
   <div id="upload-status">none</div>
 
+  <input id="hidden-file" type="file" style="display:none" />
+  <button id="custom-upload-btn" type="button">Upload Document</button>
+  <div id="custom-upload-status">none</div>
+
   <div id="drag-src" draggable="true">Drag me</div>
   <div id="drop-dst">Drop here</div>
   <div id="drop-status">waiting</div>
@@ -69,6 +73,13 @@ const TEST_HTML = `<!doctype html>
     document.getElementById('file-upload').addEventListener('change', (e) => {
       const files = Array.from(e.target.files || []).map((f) => f.name);
       document.getElementById('upload-status').textContent = files.join(',');
+    });
+    document.getElementById('custom-upload-btn').addEventListener('click', () => {
+      document.getElementById('hidden-file').click();
+    });
+    document.getElementById('hidden-file').addEventListener('change', (e) => {
+      const files = Array.from(e.target.files || []).map((f) => f.name);
+      document.getElementById('custom-upload-status').textContent = files.join(',');
     });
     const src = document.getElementById('drag-src');
     const dst = document.getElementById('drop-dst');
@@ -268,7 +279,7 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
     );
     assert.deepEqual(sel.selected, ['admin']);
 
-    // 7. File upload
+    // 7. File upload (direct input + custom button via filechooser + inline fileContents)
     const up = parseToolJson(
       await client.callTool({
         name: 'act_upload',
@@ -276,6 +287,7 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
       }),
     );
     assert.equal(up.uploadedCount, 1);
+    assert.equal(up.strategy, 'direct-input');
     const uploadText = parseToolJson(
       await client.callTool({
         name: 'evaluate_js',
@@ -283,6 +295,26 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
       }),
     );
     assert.equal(uploadText.result, 'sample.txt');
+
+    const customUp = parseToolJson(
+      await client.callTool({
+        name: 'act_upload',
+        arguments: {
+          role: 'button',
+          name: 'Upload Document',
+          fileContents: [{ name: 'notes.txt', mimeType: 'text/plain', text: 'inline content' }],
+        },
+      }),
+    );
+    assert.equal(customUp.strategy, 'filechooser');
+    assert.equal(customUp.uploadedCount, 1);
+    const customUploadText = parseToolJson(
+      await client.callTool({
+        name: 'evaluate_js',
+        arguments: { expression: "() => document.getElementById('custom-upload-status').textContent" },
+      }),
+    );
+    assert.equal(customUploadText.result, 'notes.txt');
 
     // 8. Drag and drop
     const drag = parseToolJson(

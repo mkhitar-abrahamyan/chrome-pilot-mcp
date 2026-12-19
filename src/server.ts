@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { access, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -169,6 +169,12 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       const waitUntil = args.waitUntil ?? 'domcontentloaded';
       const timeout = args.timeoutMs ?? 30000;
 
+      await manager.setOverlayStatus(
+        page,
+        'working',
+        `${args.action === 'goto' ? `Navigating to ${sanitizeUrl(args.url || '')}` : `${args.action}...`}`,
+      );
+
       if (args.action === 'goto') {
         if (!args.url) throw new Error('url is required when action="goto".');
         await page.goto(args.url, { waitUntil, timeout });
@@ -222,6 +228,11 @@ export function createChromePilotServer(manager = new BrowserManager()): {
     },
     async (args) => {
       const managed = await manager.getPage(args.tabId);
+      await manager.setOverlayStatus(
+        managed.page,
+        'working',
+        args.query ? `Inspecting elements matching "${args.query}"...` : 'Inspecting page elements...',
+      );
       let targetFrame = managed.page.mainFrame();
       if (args.frame) {
         const frameHandle = await managed.page.locator(args.frame).first().elementHandle();
@@ -350,7 +361,8 @@ export function createChromePilotServer(manager = new BrowserManager()): {
               style.display !== 'none' &&
               Number(style.opacity) > 0;
 
-            if (visOnly && !visible) continue;
+            const isFileInput = el.tagName === 'INPUT' && el.type === 'file';
+            if (visOnly && !visible && !isFileInput) continue;
 
             const labelText = Array.from(el.labels || [])
               .map((l) => (l.textContent || '').trim())
@@ -469,6 +481,12 @@ export function createChromePilotServer(manager = new BrowserManager()): {
         return rest;
       });
 
+      await manager.setOverlayStatus(
+        managed.page,
+        'done',
+        `Inspected ${publicElements.length} element(s)`,
+      );
+
       return jsonText({
         tabId: managed.id,
         url: sanitizeUrl(managed.page.url()),
@@ -563,20 +581,33 @@ export function createChromePilotServer(manager = new BrowserManager()): {
 
       const mark = diagnostics.mark();
       const previousUrl = page.url();
+      const targetDesc = describeLocator(spec);
 
-      await locator.waitFor({ state: 'visible', timeout });
-      await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
-      const box = await locator.boundingBox().catch(() => null);
-      await manager.showOverlayAction(page, args.kind, box, describeLocator(spec));
+      await manager.setOverlayStatus(page, 'working', `Looking for ${targetDesc}...`);
+      try {
+        await locator.waitFor({ state: 'visible', timeout });
+        await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+        const box = await locator.boundingBox().catch(() => null);
+        await manager.showOverlayAction(page, args.kind, box, targetDesc);
 
-      if (args.kind === 'hover') {
-        await locator.hover({ timeout });
-      } else if (args.kind === 'dblclick') {
-        await locator.dblclick({ timeout });
-      } else if (args.kind === 'rightclick') {
-        await locator.click({ button: 'right', timeout });
-      } else {
-        await locator.click({ timeout });
+        if (args.kind === 'hover') {
+          await locator.hover({ timeout });
+        } else if (args.kind === 'dblclick') {
+          await locator.dblclick({ timeout });
+        } else if (args.kind === 'rightclick') {
+          await locator.click({ button: 'right', timeout });
+        } else {
+          await locator.click({ timeout });
+        }
+        await manager.setOverlayStatus(page, 'done', `${args.kind} ${targetDesc}`);
+      } catch (err) {
+        await manager.setOverlayStatus(
+          page,
+          'error',
+          `Failed ${args.kind} ${targetDesc}: ${(err as Error).message.split('\n')[0]}`,
+          'err',
+        );
+        throw err;
       }
 
       // Brief settle window so immediate XHR/fetch failures or route changes surface in delta
@@ -630,43 +661,57 @@ export function createChromePilotServer(manager = new BrowserManager()): {
 
       const mark = diagnostics.mark();
       const previousUrl = page.url();
+      const targetDesc = describeLocator(spec);
 
-      await locator.waitFor({ state: 'visible', timeout });
-      await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+      await manager.setOverlayStatus(page, 'working', `Looking for input ${targetDesc}...`);
+      let meta: Awaited<ReturnType<typeof readFieldMetadata>> = {};
+      let sensitive = false;
+      try {
+        await locator.waitFor({ state: 'visible', timeout });
+        await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
 
-      const meta = await readFieldMetadata(locator);
-      const sensitive = isSensitiveField(meta);
-      const displayValue = sensitive ? MASK : args.value;
+        meta = await readFieldMetadata(locator);
+        sensitive = isSensitiveField(meta);
+        const displayValue = sensitive ? MASK : args.value;
 
-      const box = await locator.boundingBox().catch(() => null);
-      await manager.showOverlayAction(
-        page,
-        'fill',
-        box,
-        `${describeLocator(spec)} = "${displayValue}"`,
-      );
+        const box = await locator.boundingBox().catch(() => null);
+        await manager.showOverlayAction(
+          page,
+          'fill',
+          box,
+          `${targetDesc} = "${displayValue}"`,
+        );
 
-      if (args.clear || args.value === '') {
-        await locator.click({ timeout });
-        await page.keyboard.press('ControlOrMeta+a');
-        await page.keyboard.press('Backspace');
-        // Ensure DOM value is truly empty if select-all missed custom controls
-        const remaining = await locator.inputValue().catch(() => '');
-        if (remaining) {
-          await locator.fill('', { timeout });
+        if (args.clear || args.value === '') {
+          await locator.click({ timeout });
+          await page.keyboard.press('ControlOrMeta+a');
+          await page.keyboard.press('Backspace');
+          const remaining = await locator.inputValue().catch(() => '');
+          if (remaining) {
+            await locator.fill('', { timeout });
+          }
         }
-      }
 
-      if (args.value !== '') {
-        if (args.typeSlowly) {
-          await locator.pressSequentially(args.value, { delay: 30, timeout });
-        } else {
-          await locator.fill(args.value, { timeout });
+        if (args.value !== '') {
+          if (args.typeSlowly) {
+            await locator.pressSequentially(args.value, { delay: 30, timeout });
+          } else {
+            await locator.fill(args.value, { timeout });
+          }
         }
-      }
 
-      if (args.pressEnter) {
-        await locator.press('Enter', { timeout });
+        if (args.pressEnter) {
+          await locator.press('Enter', { timeout });
+        }
+        await manager.setOverlayStatus(page, 'done', `Filled ${targetDesc}`);
+      } catch (err) {
+        await manager.setOverlayStatus(
+          page,
+          'error',
+          `Failed fill ${targetDesc}: ${(err as Error).message.split('\n')[0]}`,
+          'err',
+        );
+        throw err;
       }
 
       await page.waitForTimeout(120);
@@ -968,6 +1013,11 @@ export function createChromePilotServer(manager = new BrowserManager()): {
     },
     async (args) => {
       const managed = await manager.getPage(args.tabId);
+      await manager.setOverlayStatus(
+        managed.page,
+        'working',
+        args.selector ? `Checking layout (${args.selector})...` : 'Checking page layout...',
+      );
       let targetFrame = managed.page.mainFrame();
       if (args.frame) {
         const fh = await managed.page.locator(args.frame).first().elementHandle();
@@ -1166,36 +1216,161 @@ export function createChromePilotServer(manager = new BrowserManager()): {
   // 19. act_upload
   server.tool(
     'act_upload',
-    'Upload one or more local files to a file input (<input type="file">) using a ref or smart locator.',
+    'Upload one or more files via local paths (`files`) or inline content (`fileContents`). Works with hidden <input type="file">, <label> wrappers, AND custom Upload buttons/dropzones (via filechooser interception).',
     {
       tabId: z.string().optional(),
       ...locatorSchemaFields,
-      files: z.array(z.string()).min(1).describe('Absolute local file paths to upload'),
+      files: z.array(z.string()).optional().describe('Absolute local file paths to upload'),
+      fileContents: z
+        .array(
+          z.object({
+            name: z.string().describe('Filename, e.g. "avatar.png" or "report.csv"'),
+            mimeType: z.string().optional().describe('MIME type (default: application/octet-stream)'),
+            base64: z.string().optional().describe('Base64-encoded file bytes'),
+            text: z.string().optional().describe('UTF-8 text file content'),
+          }),
+        )
+        .optional()
+        .describe('Inline file payloads when not uploading from disk'),
       timeoutMs: z.number().int().min(500).max(60000).optional(),
     },
     async (args) => {
       const managed = await manager.getPage(args.tabId);
       const { page, diagnostics } = managed;
-      const spec = extractLocatorSpec(args);
+      const timeout = args.timeoutMs ?? 15000;
+
+      const hasPaths = Boolean(args.files && args.files.length > 0);
+      const hasInline = Boolean(args.fileContents && args.fileContents.length > 0);
+      if (!hasPaths && !hasInline) {
+        throw new Error('Provide either `files` (local paths) or `fileContents` (inline payloads).');
+      }
+
+      let payload:
+        | string[]
+        | Array<{ name: string; mimeType: string; buffer: Buffer }>;
+      let fileNames: string[];
+
+      if (hasPaths && !hasInline) {
+        for (const p of args.files!) {
+          try {
+            await access(p);
+          } catch {
+            throw new Error(`Upload file not found or unreadable: "${p}"`);
+          }
+        }
+        payload = args.files!;
+        fileNames = args.files!;
+      } else {
+        const buffers: Array<{ name: string; mimeType: string; buffer: Buffer }> = [];
+        if (hasPaths) {
+          for (const p of args.files!) {
+            const buf = await readFile(p);
+            const name = p.split(/[\\/]/).pop() || 'file';
+            buffers.push({ name, mimeType: 'application/octet-stream', buffer: buf });
+          }
+        }
+        if (hasInline) {
+          for (const item of args.fileContents!) {
+            const buffer =
+              item.base64 !== undefined
+                ? Buffer.from(item.base64, 'base64')
+                : Buffer.from(item.text ?? '', 'utf8');
+            buffers.push({
+              name: item.name,
+              mimeType: item.mimeType || 'application/octet-stream',
+              buffer,
+            });
+          }
+        }
+        payload = buffers;
+        fileNames = buffers.map((b) => b.name);
+      }
+
+      const mark = diagnostics.mark();
+      const hasLocator = hasAnyLocator(args);
+      const spec: LocatorSpec = hasLocator
+        ? extractLocatorSpec(args)
+        : { selector: 'input[type="file"]' };
       const { locator, code, recoveredFromStaleRef } = await resolveLocatorSmart(
         page,
         spec,
         managed.refLocatorMap,
       );
-      const mark = diagnostics.mark();
+      const targetDesc = describeLocator(spec);
 
-      const box = await locator.boundingBox().catch(() => null);
-      await manager.showOverlayAction(page, 'fill', box, `upload ${args.files.length} file(s)`);
-      await locator.setInputFiles(args.files, { timeout: args.timeoutMs ?? 15000 });
-      await page.waitForTimeout(100);
+      await manager.setOverlayStatus(
+        page,
+        'working',
+        `Uploading ${fileNames.length} file(s) to ${targetDesc}...`,
+      );
+
+      let strategy: 'direct-input' | 'nested-input' | 'filechooser' = 'direct-input';
+
+      try {
+        await locator.waitFor({ state: 'attached', timeout });
+        const elInfo = await locator.evaluate((el) => {
+          const input = el as HTMLInputElement;
+          const isFile = el.tagName === 'INPUT' && input.type === 'file';
+          const hasNestedFile = !isFile && Boolean(el.querySelector('input[type="file"]'));
+          return { isFile, hasNestedFile };
+        });
+
+        const box = await locator.boundingBox().catch(() => null);
+        await manager.showOverlayAction(
+          page,
+          'upload',
+          box,
+          `${fileNames.length} file(s) -> ${targetDesc}`,
+        );
+
+        if (elInfo.isFile) {
+          strategy = 'direct-input';
+          await locator.setInputFiles(payload, { timeout });
+        } else if (elInfo.hasNestedFile) {
+          strategy = 'nested-input';
+          await locator.locator('input[type="file"]').first().setInputFiles(payload, { timeout });
+        } else {
+          // Custom Upload button, <label>, or JS-triggered file picker -> intercept filechooser
+          strategy = 'filechooser';
+          const [chooser] = await Promise.all([
+            page.waitForEvent('filechooser', { timeout: Math.min(timeout, 8000) }),
+            locator.click({ timeout }),
+          ]);
+          await chooser.setFiles(payload);
+        }
+
+        await manager.setOverlayStatus(
+          page,
+          'done',
+          `Uploaded ${fileNames.length} file(s) (${strategy})`,
+        );
+      } catch (err) {
+        await manager.setOverlayStatus(
+          page,
+          'error',
+          `Upload failed: ${(err as Error).message.split('\n')[0]}`,
+          'err',
+        );
+        throw err;
+      }
+
+      await page.waitForTimeout(120);
       await diagnostics.flush(400);
+      const delta = diagnostics.diffSince(mark);
+
+      if (hasPaths && !hasInline) {
+        manager.recorder.record({ kind: 'upload', locatorCode: code, files: args.files }, delta);
+      }
 
       return jsonText({
         ok: true,
         tabId: managed.id,
         locator: code,
-        uploadedCount: args.files.length,
-        diagnostics: diagnostics.diffSince(mark),
+        strategy,
+        uploadedCount: fileNames.length,
+        files: fileNames,
+        recoveredFromStaleRef: recoveredFromStaleRef || undefined,
+        diagnostics: delta,
       });
     },
   );
@@ -1228,9 +1403,12 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       const mark = diagnostics.mark();
       const timeout = args.timeoutMs ?? 15000;
 
-      const box = await source.locator.boundingBox().catch(() => null);
-      await manager.showOverlayAction(page, 'click', box, 'drag -> drop');
+      const srcBox = await source.locator.boundingBox().catch(() => null);
+      await manager.showOverlayAction(page, 'drag', srcBox, `drag ${source.code}`);
+      const dstBox = await target.locator.boundingBox().catch(() => null);
       await source.locator.dragTo(target.locator, { timeout });
+      await manager.showOverlayAction(page, 'drag', dstBox, `dropped on ${target.code}`);
+      await manager.setOverlayStatus(page, 'done', `Dragged ${source.code} -> ${target.code}`);
       await page.waitForTimeout(120);
       await diagnostics.flush(400);
 

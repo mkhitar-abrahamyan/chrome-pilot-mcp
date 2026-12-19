@@ -84,6 +84,11 @@ export class ActionRecorder {
             lines.push(`  await page.keyboard.press(${JSON.stringify(step.key || '')});`);
           }
           break;
+        case 'upload':
+          if (step.locatorCode) {
+            lines.push(`  await ${step.locatorCode}.setInputFiles(${JSON.stringify(step.files ?? [])});`);
+          }
+          break;
         case 'url_assert':
           lines.push(`  await expect(page).toHaveURL(${JSON.stringify(step.url || '')});`);
           break;
