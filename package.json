@@ -1,9 +1,19 @@
 {
   "name": "chrome-pilot-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Advanced Playwright-over-CDP Chrome MCP server with smart locators, inline diagnostics, auto visual overlay, network mocking, layout checks, and Playwright test recording.",
   "type": "module",
   "main": "dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./lib": {
+      "types": "./dist/lib.d.ts",
+      "default": "./dist/lib.js"
+    }
+  },
   "bin": {
     "chrome-pilot-mcp": "dist/index.js"
   },

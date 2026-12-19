@@ -30,6 +30,12 @@ export interface ConnectOptions {
   channel?: string;
   executablePath?: string;
   overlayEnabled?: boolean;
+  /** Persistent Chrome profile directory used with `chromium.launchPersistentContext()`. */
+  userDataDir?: string;
+  /** Prevent registering `OVERLAY_INIT_SCRIPT` on the BrowserContext (zero DOM injection). */
+  disableOverlay?: boolean;
+  /** Restrict `act_upload` local file paths strictly to files inside these root directories. */
+  allowedUploadRoots?: string[];
 }
 
 export type DevicePreset =
@@ -102,6 +108,9 @@ export class BrowserManager {
   private nextTabSeq = 1;
   private activeTabId: string | null = null;
   private overlayEnabled = true;
+  private disableOverlay = false;
+  private persistentContext = false;
+  private allowedUploadRoots: string[] | undefined;
   private initScriptAdded = new WeakSet<BrowserContext>();
   private mockRoutes = new Map<string, ActiveRouteHandler>();
   private nextMockSeq = 1;
@@ -112,7 +121,18 @@ export class BrowserManager {
   public readonly recorder = new ActionRecorder();
 
   isConnected(): boolean {
+    if (this.persistentContext) {
+      return Boolean(this.context && this.pages.size > 0);
+    }
     return Boolean(this.browser && this.browser.isConnected());
+  }
+
+  getAllowedUploadRoots(): string[] | undefined {
+    return this.allowedUploadRoots ? [...this.allowedUploadRoots] : undefined;
+  }
+
+  setAllowedUploadRoots(roots?: string[]): void {
+    this.allowedUploadRoots = roots && roots.length > 0 ? [...roots] : undefined;
   }
 
   getConnectionInfo(): {
@@ -155,8 +175,17 @@ export class BrowserManager {
     cdpUrl?: string;
     tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>;
   }> {
-    if (options.overlayEnabled !== undefined) {
+    if (options.disableOverlay !== undefined) {
+      this.disableOverlay = options.disableOverlay;
+      if (options.disableOverlay) {
+        this.overlayEnabled = false;
+      }
+    }
+    if (options.overlayEnabled !== undefined && !this.disableOverlay) {
       this.overlayEnabled = options.overlayEnabled;
+    }
+    if (options.allowedUploadRoots !== undefined) {
+      this.setAllowedUploadRoots(options.allowedUploadRoots);
     }
 
     const mode: ConnectionMode =
@@ -197,6 +226,47 @@ export class BrowserManager {
             `or call browser_connect with mode="launch" or mode="auto".`,
         );
       }
+    }
+
+    if (options.userDataDir) {
+      const persistentOpts: Parameters<typeof chromium.launchPersistentContext>[1] = {
+        headless: options.headless ?? false,
+        viewport: options.headless ? { width: 1280, height: 800 } : null,
+        acceptDownloads: true,
+      };
+      if (options.executablePath) {
+        persistentOpts.executablePath = options.executablePath;
+      } else {
+        persistentOpts.channel = options.channel || 'chrome';
+      }
+      try {
+        this.context = await chromium.launchPersistentContext(options.userDataDir, persistentOpts);
+      } catch (err) {
+        if (!options.executablePath && !options.channel) {
+          this.context = await chromium.launchPersistentContext(options.userDataDir, {
+            headless: options.headless ?? false,
+            viewport: options.headless ? { width: 1280, height: 800 } : null,
+            acceptDownloads: true,
+          });
+        } else {
+          throw err;
+        }
+      }
+      this.browser = this.context.browser();
+      this.persistentContext = true;
+      this.connectionKind = 'launched';
+      this.cdpUrl = null;
+      await this.setupContext(this.context);
+      const existingPages = this.context.pages();
+      const firstPage = existingPages[0] ?? (await this.context.newPage());
+      for (const p of this.context.pages()) {
+        this.registerPage(p, true);
+      }
+      this.activeTabId = this.pageToId.get(firstPage) ?? null;
+      return {
+        kind: 'launched',
+        tabs: await this.listTabs(),
+      };
     }
 
     const launchOptions: Parameters<typeof chromium.launch>[0] = {
@@ -650,7 +720,9 @@ export class BrowserManager {
 
       await this.clearNetworkMocks().catch(() => {});
 
-      if (this.browser) {
+      if (this.persistentContext && this.context) {
+        await this.context.close().catch(() => {});
+      } else if (this.browser) {
         await this.browser.close().catch(() => {});
       }
     };
@@ -662,6 +734,7 @@ export class BrowserManager {
 
     this.browser = null;
     this.context = null;
+    this.persistentContext = false;
     this.connectionKind = null;
     this.cdpUrl = null;
     this.pages.clear();
@@ -743,7 +816,9 @@ export class BrowserManager {
   private async setupContext(context: BrowserContext): Promise<void> {
     if (!this.initScriptAdded.has(context)) {
       this.initScriptAdded.add(context);
-      await context.addInitScript(OVERLAY_INIT_SCRIPT);
+      if (!this.disableOverlay) {
+        await context.addInitScript(OVERLAY_INIT_SCRIPT);
+      }
       context.on('page', (page) => {
         const entry = this.registerPage(page, true);
         if (!this.activeTabId) {

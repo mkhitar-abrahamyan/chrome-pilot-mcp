@@ -166,7 +166,7 @@ test('e2e: full live Chrome MCP session over stdio', { timeout: 60000 }, async (
     await client.connect(transport);
 
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 26);
+    assert.equal(listed.tools.length, 30);
 
     // 1. Launch headless Chrome
     const conn = parseToolJson(

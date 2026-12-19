@@ -4,6 +4,15 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { BrowserManager } from './browser-manager.js';
 import {
+  dispatchDropzoneFiles,
+  extractVirtualizedList,
+  humanType,
+  scrollPage,
+  selectCombobox,
+} from './actions.js';
+import { checkPageGuards } from './guards.js';
+import { validateUploadPaths } from './upload-jail.js';
+import {
   describeLocator,
   readFieldMetadata,
   resolveLocatorSmart,
@@ -71,7 +80,7 @@ export function createChromePilotServer(manager = new BrowserManager()): {
 } {
   const server = new McpServer({
     name: 'chrome-pilot-mcp',
-    version: '0.1.0',
+    version: '0.2.0',
   });
 
   // 1. browser_connect
@@ -88,6 +97,9 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       channel: z.string().optional().describe('Browser channel when launching (default: chrome)'),
       executablePath: z.string().optional().describe('Custom Chrome/Chromium executable path'),
       overlayEnabled: z.boolean().optional().describe('Enable automatic visual agent overlay (default: true)'),
+      userDataDir: z.string().optional().describe('Persistent Chrome profile directory for launch mode'),
+      disableOverlay: z.boolean().optional().describe('Skip injecting overlay init script into pages (default: false)'),
+      allowedUploadRoots: z.array(z.string()).optional().describe('Restrict act_upload local paths strictly to these directories'),
     },
     async (args) => {
       const result = await manager.connect(args);
@@ -230,6 +242,7 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       frame: z.string().optional().describe('Optional iframe CSS selector to inspect inside a frame'),
       pierceShadow: z.boolean().optional().describe('Traverse open Shadow DOM roots (default: true)'),
       onlyVisible: z.boolean().optional().describe('Only return visible elements (default: true)'),
+      noDomMutation: z.boolean().optional().describe('Read-only inspect without stamping data-cp-ref attributes on the live DOM (default: false)'),
       limit: z.number().int().min(1).max(200).optional().describe('Max elements to return (default: 40)'),
     },
     async (args) => {
@@ -260,12 +273,13 @@ export function createChromePilotServer(manager = new BrowserManager()): {
         'a, button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="tab"], [data-testid]';
       const onlyVisible = args.onlyVisible ?? true;
       const pierceShadow = args.pierceShadow ?? true;
+      const noDomMutation = args.noDomMutation ?? false;
       const limit = args.limit ?? 40;
       const query = (args.query || '').toLowerCase().trim();
       const frameSelector = args.frame;
 
       const items = await targetFrame.evaluate(
-        ({ sel, visOnly, shadow, maxItems, q, frameSel }) => {
+        ({ sel, visOnly, shadow, maxItems, q, frameSel, readOnlyDom }) => {
           const queryAllDeep = (root: Document | ShadowRoot, css: string): Element[] => {
             const results: Element[] = Array.from(root.querySelectorAll(css));
             if (!shadow) return results;
@@ -407,7 +421,9 @@ export function createChromePilotServer(manager = new BrowserManager()): {
                 : undefined;
 
             const ref = `e${refSeq++}`;
-            el.setAttribute('data-cp-ref', ref);
+            if (!readOnlyDom) {
+              el.setAttribute('data-cp-ref', ref);
+            }
             const tag = el.tagName.toLowerCase();
             const effectiveLabel = labelText || ariaLabel;
             const inShadow = el.getRootNode() instanceof ShadowRoot;
@@ -456,6 +472,7 @@ export function createChromePilotServer(manager = new BrowserManager()): {
           maxItems: limit,
           q: query,
           frameSel: frameSelector || null,
+          readOnlyDom: noDomMutation,
         },
       );
 
@@ -658,6 +675,7 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       clear: z.boolean().optional().describe('Use keyboard select-all + Backspace before filling (recommended for React-controlled inputs)'),
       typeSlowly: z.boolean().optional().describe('Type character by character instead of instant fill'),
       pressEnter: z.boolean().optional().describe('Press Enter after filling'),
+      humanJitter: z.boolean().optional().describe('Use randomized human-like per-keystroke cadence when typeSlowly is enabled'),
       timeoutMs: z.number().int().min(500).max(60000).optional(),
     },
     async (args) => {
@@ -706,7 +724,11 @@ export function createChromePilotServer(manager = new BrowserManager()): {
 
         if (args.value !== '') {
           if (args.typeSlowly) {
-            await locator.pressSequentially(args.value, { delay: 30, timeout });
+            if (args.humanJitter) {
+              await humanType(locator, args.value, { timeoutMs: timeout });
+            } else {
+              await locator.pressSequentially(args.value, { delay: 30, timeout });
+            }
           } else {
             await locator.fill(args.value, { timeout });
           }
@@ -1274,19 +1296,21 @@ export function createChromePilotServer(manager = new BrowserManager()): {
       let fileNames: string[];
 
       if (hasPaths && !hasInline) {
-        for (const p of args.files!) {
+        const validated = validateUploadPaths(args.files!, manager.getAllowedUploadRoots());
+        for (const p of validated) {
           try {
             await access(p);
           } catch {
             throw new Error(`Upload file not found or unreadable: "${p}"`);
           }
         }
-        payload = args.files!;
-        fileNames = args.files!;
+        payload = validated;
+        fileNames = validated;
       } else {
         const buffers: Array<{ name: string; mimeType: string; buffer: Buffer }> = [];
         if (hasPaths) {
-          for (const p of args.files!) {
+          const validated = validateUploadPaths(args.files!, manager.getAllowedUploadRoots());
+          for (const p of validated) {
             const buf = await readFile(p);
             const name = p.split(/[\\/]/).pop() || 'file';
             buffers.push({ name, mimeType: 'application/octet-stream', buffer: buf });
@@ -1327,7 +1351,7 @@ export function createChromePilotServer(manager = new BrowserManager()): {
         `Uploading ${fileNames.length} file(s) to ${targetDesc}...`,
       );
 
-      let strategy: 'direct-input' | 'nested-input' | 'filechooser' = 'direct-input';
+      let strategy: 'direct-input' | 'nested-input' | 'filechooser' | 'dropzone' = 'direct-input';
 
       try {
         await locator.waitFor({ state: 'attached', timeout });
@@ -1371,11 +1395,16 @@ export function createChromePilotServer(manager = new BrowserManager()): {
             box,
             `${fileNames.length} file(s) -> ${targetDesc}`,
           );
-          const [chooser] = await Promise.all([
-            page.waitForEvent('filechooser', { timeout }),
-            locator.click({ timeout }),
-          ]);
-          await chooser.setFiles(payload);
+          try {
+            const [chooser] = await Promise.all([
+              page.waitForEvent('filechooser', { timeout: Math.min(timeout, 4000) }),
+              locator.click({ timeout }),
+            ]);
+            await chooser.setFiles(payload);
+          } catch {
+            strategy = 'dropzone';
+            await dispatchDropzoneFiles(locator, payload);
+          }
         }
 
         await manager.setOverlayStatus(
@@ -1960,6 +1989,99 @@ export function createChromePilotServer(manager = new BrowserManager()): {
           await manager.setOverlayEnabled(true);
         }
       }
+    },
+  );
+
+  // 27. act_scroll
+  server.tool(
+    'act_scroll',
+    'Scroll the page window or a specific scrollable container cleanly with optional stepped human-like pacing.',
+    {
+      tabId: z.string().optional(),
+      containerSelector: z.string().optional().describe('Optional CSS selector for an inner scrollable container'),
+      deltaY: z.number().optional().describe('Vertical scroll delta in px (default: 600)'),
+      deltaX: z.number().optional().describe('Horizontal scroll delta in px (default: 0)'),
+      steps: z.number().int().min(1).max(50).optional().describe('Number of incremental scroll steps (default: 1)'),
+      stepDelayMs: z.number().int().min(0).max(5000).optional().describe('Delay between steps in ms (default: 250)'),
+      toBottom: z.boolean().optional().describe('Jump directly to bottom of page/container'),
+    },
+    async (args) => {
+      const managed = await manager.getPage(args.tabId);
+      const res = await scrollPage(managed.page, args);
+      return jsonText({ ok: true, tabId: managed.id, ...res });
+    },
+  );
+
+  // 28. page_extract
+  server.tool(
+    'page_extract',
+    'Scroll through a virtualized or infinite-scroll list container, collecting deduplicated full non-truncated item text and links.',
+    {
+      tabId: z.string().optional(),
+      containerSelector: z.string().optional().describe('Optional scrollable list container CSS selector'),
+      itemSelector: z.string().describe('CSS selector for each list item/card'),
+      keyAttribute: z.string().optional().describe('Optional data-* attribute used as deduplication key'),
+      maxScrolls: z.number().int().min(1).max(50).optional(),
+      maxItems: z.number().int().min(1).max(500).optional(),
+      stepPx: z.number().int().min(50).max(3000).optional(),
+      stepDelayMs: z.number().int().min(50).max(5000).optional(),
+    },
+    async (args) => {
+      const managed = await manager.getPage(args.tabId);
+      const result = await extractVirtualizedList(managed.page, args);
+      return jsonText({ ok: true, tabId: managed.id, count: result.items.length, ...result });
+    },
+  );
+
+  // 29. act_combobox
+  server.tool(
+    'act_combobox',
+    'Select an option in custom ARIA comboboxes, React-Select menus, LinkedIn Easy Apply dropdowns, or typeahead pickers.',
+    {
+      tabId: z.string().optional(),
+      ...locatorSchemaFields,
+      optionText: z.string().describe('Visible text of the option to choose'),
+      filterText: z.string().optional().describe('Optional search text to type before choosing'),
+      optionSelector: z.string().optional().describe('Custom CSS selector for dropdown option items'),
+      exact: z.boolean().optional().describe('Match optionText exactly'),
+      timeoutMs: z.number().int().min(500).max(60000).optional(),
+    },
+    async (args) => {
+      const managed = await manager.getPage(args.tabId);
+      const spec = extractLocatorSpec(args);
+      const { locator, code, recoveredFromStaleRef } = await resolveLocatorSmart(
+        managed.page,
+        spec,
+        managed.refLocatorMap,
+      );
+      const result = await selectCombobox(managed.page, locator, {
+        optionText: args.optionText,
+        filterText: args.filterText,
+        optionSelector: args.optionSelector,
+        exact: args.exact,
+        timeoutMs: args.timeoutMs,
+      });
+      return jsonText({
+        ok: true,
+        tabId: managed.id,
+        locator: code,
+        ...result,
+        recoveredFromStaleRef: recoveredFromStaleRef || undefined,
+      });
+    },
+  );
+
+  // 30. page_check_guards
+  server.tool(
+    'page_check_guards',
+    'Read-only check for CAPTCHA, Cloudflare challenge, LinkedIn checkpoint/authwall, login wall, or HTTP 429/999 rate-limit signals so automation can halt safely for human takeover.',
+    {
+      tabId: z.string().optional(),
+    },
+    async (args) => {
+      const managed = await manager.getPage(args.tabId);
+      const result = await checkPageGuards(managed.page, managed.diagnostics);
+      return jsonText({ tabId: managed.id, ...result });
     },
   );
 

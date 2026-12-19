@@ -181,7 +181,7 @@ export interface RecordedStep {
   locatorCode?: string;
   value?: string;
   files?: string[];
-  uploadStrategy?: 'direct-input' | 'nested-input' | 'filechooser';
+  uploadStrategy?: 'direct-input' | 'nested-input' | 'filechooser' | 'dropzone';
   envVar?: string;
   url?: string;
   key?: string;
