@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -746,7 +747,7 @@ export class BrowserManager {
       return (await this.probeCdp(explicitUrl)) ? explicitUrl : null;
     }
 
-    // 1. Check standard ports first
+    // 1. Check standard HTTP CDP ports first
     for (const port of [9222, 9223, 9229]) {
       const candidate = `http://127.0.0.1:${port}`;
       if (await this.probeCdp(candidate)) {
@@ -754,27 +755,45 @@ export class BrowserManager {
       }
     }
 
-    // 2. Check Chrome DevToolsActivePort files (Windows, macOS, Linux)
+    // 2. Check Chrome/Edge/Brave/Chromium DevToolsActivePort files (Windows, macOS, Linux).
+    // Chrome 136+ `chrome://inspect/#remote-debugging` disables HTTP `/json/version` and only
+    // accepts direct WebSocket connections to `ws://127.0.0.1:<port><wsPath>` from line 2!
     const home = homedir();
     const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
     const portFiles = [
       join(localAppData, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort'),
       join(localAppData, 'Google', 'Chrome Beta', 'User Data', 'DevToolsActivePort'),
+      join(localAppData, 'Google', 'Chrome SxS', 'User Data', 'DevToolsActivePort'),
       join(localAppData, 'Microsoft', 'Edge', 'User Data', 'DevToolsActivePort'),
+      join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data', 'DevToolsActivePort'),
+      join(localAppData, 'Chromium', 'User Data', 'DevToolsActivePort'),
       join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Google', 'Chrome Canary', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Microsoft Edge', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Arc', 'User Data', 'DevToolsActivePort'),
+      join(home, 'Library', 'Application Support', 'Chromium', 'DevToolsActivePort'),
       join(home, '.config', 'google-chrome', 'DevToolsActivePort'),
+      join(home, '.config', 'google-chrome-beta', 'DevToolsActivePort'),
+      join(home, '.config', 'microsoft-edge', 'DevToolsActivePort'),
+      join(home, '.config', 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort'),
       join(home, '.config', 'chromium', 'DevToolsActivePort'),
+      join(home, 'snap', 'chromium', 'common', 'chromium', 'DevToolsActivePort'),
     ];
 
     for (const file of portFiles) {
       try {
         const raw = (await readFile(file, 'utf8')).trim();
-        const [portLine] = raw.split(/\r?\n/);
-        const port = Number(portLine?.trim());
+        const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const port = Number(lines[0]);
+        const wsPath = lines[1] && lines[1].startsWith('/') ? lines[1] : '/devtools/browser';
         if (Number.isInteger(port) && port > 0 && port < 65536) {
-          const candidate = `http://127.0.0.1:${port}`;
-          if (await this.probeCdp(candidate)) {
-            return candidate;
+          const httpCandidate = `http://127.0.0.1:${port}`;
+          if (await this.probeCdp(httpCandidate)) {
+            return httpCandidate;
+          }
+          if (lines[1] && (await this.probeTcpPort('127.0.0.1', port))) {
+            return `ws://127.0.0.1:${port}${wsPath}`;
           }
         }
       } catch {
@@ -785,8 +804,31 @@ export class BrowserManager {
     return null;
   }
 
+  private probeTcpPort(host: string, port: number, timeoutMs = 800): Promise<boolean> {
+    return new Promise((resolve) => {
+      const socket = new Socket();
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        resolve(ok);
+      };
+      socket.setTimeout(timeoutMs);
+      socket.once('connect', () => done(true));
+      socket.once('timeout', () => done(false));
+      socket.once('error', () => done(false));
+      socket.connect(port, host);
+    });
+  }
+
   private async probeCdp(cdpUrl: string): Promise<boolean> {
     try {
+      if (/^wss?:\/\//i.test(cdpUrl)) {
+        const parsed = new URL(cdpUrl);
+        const port = Number(parsed.port || (parsed.protocol === 'wss:' ? 443 : 80));
+        return await this.probeTcpPort(parsed.hostname || '127.0.0.1', port);
+      }
       const base = cdpUrl.replace(/\/$/, '');
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1200);
@@ -801,10 +843,13 @@ export class BrowserManager {
   private async attachToBrowser(browser: Browser): Promise<void> {
     const contexts = browser.contexts();
     this.context = contexts[0] ?? (await browser.newContext());
-    await this.setupContext(this.context);
-
-    for (const page of this.context.pages()) {
-      this.registerPage(page, false);
+    for (const ctx of browser.contexts()) {
+      await this.setupContext(ctx);
+      for (const page of ctx.pages()) {
+        if (!page.isClosed()) {
+          this.registerPage(page, false);
+        }
+      }
     }
 
     if (!this.activeTabId) {
